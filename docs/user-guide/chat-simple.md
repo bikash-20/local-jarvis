@@ -28,6 +28,35 @@ jarvis ask "What is quantum computing?"
 
 That's it. No API keys, no tools, no cloud -- just a local model answering your questions.
 
+## Offline voice chat
+
+OpenJarvis supports local Kokoro speech output and Faster-Whisper speech input.
+For Vosk speech input, install the `speech-vosk` extra and point the config at
+an existing Vosk model directory:
+
+```bash
+uv sync --python 3.12 --extra voice --extra speech-vosk
+```
+
+```toml
+[speech]
+backend = "vosk"
+vosk_model_path = "~/models/vosk-model-small-en-us-0.15"
+language = "en"
+tts_backend = "kokoro"
+voice_id = "bm_george"
+```
+
+Then start voice chat:
+
+```bash
+uv run --python 3.12 jarvis chat --voice
+```
+
+The Kokoro model may need to download once on first use; after its model assets
+are cached, speech synthesis runs locally. Vosk recognizes the language of its
+configured model, so choose a matching model directory.
+
 ## CLI Commands
 
 ```bash

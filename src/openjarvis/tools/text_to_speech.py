@@ -42,7 +42,8 @@ class TextToSpeechTool(BaseTool):
                     "backend": {
                         "type": "string",
                         "description": (
-                            "TTS backend (cartesia, elevenlabs, kokoro, openai_tts)."
+                            "TTS backend (cartesia, elevenlabs, kokoro, "
+                            "mlx_tts, openai_tts)."
                         ),
                     },
                     "output_dir": {
@@ -103,7 +104,19 @@ class TextToSpeechTool(BaseTool):
             )
 
         backend_cls = TTSRegistry.get(backend_key)
-        backend = backend_cls()
+        config_obj = None
+        try:
+            from openjarvis.core.config import load_config
+
+            config_obj = load_config()
+        except Exception:
+            pass
+        if backend_key == "mlx_tts" and config_obj is not None:
+            from openjarvis.speech._tts_discovery import _instantiate_tts_backend
+
+            backend = _instantiate_tts_backend(backend_key, backend_cls, config_obj)
+        else:
+            backend = backend_cls()
 
         # Only forward parameters the caller (or config) actually set. Passing
         # voice_id="" or speed=1.0 unconditionally overrides each backend's own

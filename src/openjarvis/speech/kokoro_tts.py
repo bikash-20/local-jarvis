@@ -19,10 +19,12 @@ import logging
 import sys
 import threading
 import types
+import warnings
 from collections import OrderedDict
 from typing import Any, Dict, List
 
 from openjarvis.core.registry import TTSRegistry
+from openjarvis.speech._audio_utils import polish_speech_audio
 from openjarvis.speech.tts import TTSBackend, TTSResult
 
 logger = logging.getLogger(__name__)
@@ -227,6 +229,9 @@ class KokoroTTSBackend(TTSBackend):
         if device == "auto":
             # A real Kokoro install always brings torch. Keeping this fallback
             # makes dependency probes and lightweight mocked tests graceful.
+            # Avoid auto-selecting Apple MPS: Kokoro's ISTFTNet/BiLSTM runs
+            # 2x-3x slower on MPS than CPU and exhibits audible phase/metallic
+            # drift on Apple Silicon. Callers may still pass device="mps".
             try:
                 import torch
             except ImportError:
@@ -234,10 +239,6 @@ class KokoroTTSBackend(TTSBackend):
             else:
                 if torch.cuda.is_available():
                     device = "cuda"
-                elif getattr(torch.backends, "mps", None) is not None and (
-                    torch.backends.mps.is_available()
-                ):
-                    device = "mps"
                 else:
                     device = "cpu"
 
@@ -245,7 +246,18 @@ class KokoroTTSBackend(TTSBackend):
         if self._model_path:
             model_kwargs["model"] = self._model_path
         try:
-            self._model = KModel(**model_kwargs).to(device).eval()
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r".*dropout option adds dropout after all but last.*",
+                    category=UserWarning,
+                )
+                warnings.filterwarnings(
+                    "ignore",
+                    message=r".*weight_norm.*deprecated.*",
+                    category=FutureWarning,
+                )
+                self._model = KModel(**model_kwargs).to(device).eval()
         except RuntimeError as exc:
             raise RuntimeError(
                 f"Failed to initialize Kokoro on device {device!r}: {exc}"
@@ -297,7 +309,7 @@ class KokoroTTSBackend(TTSBackend):
                 metadata={"backend": "kokoro", "lang_code": lang_code},
             )
 
-        combined = np.concatenate(samples)
+        combined = polish_speech_audio(np.concatenate(samples), 24000)
         buf = io.BytesIO()
         sf.write(buf, combined, 24000, format=output_format.upper())
         buf.seek(0)
@@ -320,14 +332,24 @@ class KokoroTTSBackend(TTSBackend):
             # American English
             "af_heart",
             "af_bella",
+            "af_aoede",
+            "af_jessica",
             "af_nicole",
+            "af_nova",
             "af_sarah",
             "af_sky",
             "am_adam",
+            "am_eric",
+            "am_fenrir",
+            "am_liam",
             "am_michael",
             # British English
+            "bf_alice",
             "bf_emma",
             "bf_isabella",
+            "bf_lily",
+            "bm_daniel",
+            "bm_fable",
             "bm_george",
             "bm_lewis",
             # Mandarin Chinese

@@ -19,7 +19,7 @@ from openjarvis.agents._stubs import (
     ToolUsingAgent,
 )
 from openjarvis.cli._voice_chat import VOICE_EXIT, VoiceSession, record_voice, speak
-from openjarvis.cli.chat_cmd import _read_input, chat
+from openjarvis.cli.chat_cmd import _read_input, _swasti_greeting, chat
 from openjarvis.core.config import JarvisConfig
 from openjarvis.core.events import Event, EventBus, EventType
 from openjarvis.core.registry import AgentRegistry, ToolRegistry
@@ -90,6 +90,22 @@ class TestChatCommand:
         assert result.exit_code == 0
         assert "/quit" in result.output
 
+    @pytest.mark.parametrize(
+        ("hour", "expected"),
+        [
+            (2, "Good night, Boss."),
+            (8, "Good morning, Boss."),
+            (14, "Good afternoon, Boss."),
+            (19, "Good evening, Boss."),
+        ],
+    )
+    def test_swasti_greeting_uses_local_time(self, hour: int, expected: str) -> None:
+        from datetime import datetime
+
+        assert _swasti_greeting(datetime(2026, 12, 15, hour).astimezone()).startswith(
+            expected
+        )
+
     def test_voice_mode_preserves_typed_slash_commands(self) -> None:
         engine = MagicMock()
         engine.engine_id = "mock"
@@ -141,6 +157,56 @@ class TestChatCommand:
         assert result.exit_code == 0
         assert result.exception is None
         assert "Goodbye!" in result.output
+
+    def test_voice_slash_command_controls_mute_speed_and_voice(self) -> None:
+        engine = MagicMock()
+        engine.engine_id = "mock"
+        config = JarvisConfig()
+        config.intelligence.default_model = "test-model"
+
+        with (
+            patch("openjarvis.cli.chat_cmd.load_config", return_value=config),
+            patch("openjarvis.engine.get_engine", return_value=("mock", engine)),
+            patch("openjarvis.intelligence.register_builtin_models"),
+            patch("openjarvis.cli._voice_chat.record_voice"),
+        ):
+            result = CliRunner().invoke(
+                chat,
+                ["--voice", "--model", "test-model"],
+                input=(
+                    "/voice\n/voice mute\n/voice speed 1.1\n"
+                    "/voice set af_heart\n/voice unmute\n/quit\n"
+                ),
+            )
+
+        assert result.exit_code == 0
+        assert "Voice output muted." in result.output
+        assert "speed=1.10x" in result.output
+        assert "voice=af_heart" in result.output
+        assert "Voice output enabled." in result.output
+
+    def test_swasti_greeting_keyboard_interrupt_is_handled_cleanly(self) -> None:
+        engine = MagicMock()
+        engine.engine_id = "mock"
+        config = JarvisConfig()
+        config.intelligence.default_model = "test-model"
+        config.memory_files.persona_name = "swasti"
+
+        with (
+            patch("openjarvis.cli.chat_cmd.load_config", return_value=config),
+            patch("openjarvis.engine.get_engine", return_value=("mock", engine)),
+            patch("openjarvis.intelligence.register_builtin_models"),
+            patch("openjarvis.cli.chat_cmd.speak", side_effect=KeyboardInterrupt),
+        ):
+            result = CliRunner().invoke(
+                chat,
+                ["--voice", "--model", "test-model"],
+                input="/quit\n",
+            )
+
+        assert result.exit_code == 0
+        assert result.exception is None
+        assert "Greeting skipped." in result.output
 
 
 class TestReadInput:

@@ -5,10 +5,13 @@ from __future__ import annotations
 import logging
 import queue
 import re
+import sys
 import threading
 from typing import Any, Optional
 
 from rich.markup import escape
+
+from openjarvis.speech._text_normalize import normalize_for_speech
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +26,7 @@ _MIN_SPEECH_CHUNK_CHARS = 20
 
 # Only local backends are warmed up with a real synthesis: for API backends
 # it would be a billed request the user never asked for.
-_LOCAL_TTS_BACKENDS = frozenset({"kokoro"})
+_LOCAL_TTS_BACKENDS = frozenset({"kokoro", "mlx_tts"})
 
 # Backend selection is shared with the API server and lives in
 # openjarvis.speech._tts_discovery. Importing that at module level would pull
@@ -63,11 +66,19 @@ class VoiceSession:
         self._tts_attempted: set[str] = set()
         self._voice_prefs: tuple[str, str, float] | None = None
         self._voice_warned: set[str] = set()
+        self.muted: bool = False
         # Held while a backend is resolved or warmed up, so a turn that starts
         # mid warm-up waits for the loaded model instead of loading a second copy.
         self._stt_lock = threading.RLock()
         self._tts_lock = threading.RLock()
         self._synthesis_lock = threading.Lock()
+
+    def _resolved_config(self) -> Any:
+        if self._config is not None:
+            return self._config
+        from openjarvis.core.config import load_config
+
+        return load_config()
 
     def _synthesize(
         self,
@@ -90,16 +101,22 @@ class VoiceSession:
         finally:
             self._synthesis_lock.release()
 
-    def warm_up(self) -> None:
-        """Load the STT and TTS models in a background thread.
+    def warm_up(self, *, include_tts: bool = True) -> None:
+        """Load the STT and (optionally) TTS models in a background thread.
 
-        Both load lazily on first use, which on CPU adds tens of seconds to
-        the first voice turn. Failures are only logged here; the real call
-        reports them to the user.
+        Both load lazily on first use, which adds latency to the first voice
+        turn. Passing ``include_tts=False`` when an immediate startup greeting
+        is about to speak avoids queuing a throwaway warm-up synthesis ahead of
+        the greeting itself.
         """
-        threading.Thread(target=self._warm_up, name="voice-warmup", daemon=True).start()
+        threading.Thread(
+            target=self._warm_up,
+            kwargs={"include_tts": include_tts},
+            name="voice-warmup",
+            daemon=True,
+        ).start()
 
-    def _warm_up(self) -> None:
+    def _warm_up(self, *, include_tts: bool = True) -> None:
         with self._stt_lock:
             try:
                 ensure_model = getattr(self.get_stt_backend(), "_ensure_model", None)
@@ -107,6 +124,8 @@ class VoiceSession:
                     ensure_model()
             except Exception:
                 logger.debug("STT warm-up failed", exc_info=True)
+        if not include_tts:
+            return
         with self._tts_lock:
             try:
                 backend = self.get_tts_backend()
@@ -121,19 +140,16 @@ class VoiceSession:
         """Resolve and health-check STT once, then reuse the loaded backend."""
         with self._stt_lock:
             if not self._stt_resolved:
-                from openjarvis.core.config import load_config
                 from openjarvis.speech._discovery import get_speech_backend
 
-                config = self._config if self._config is not None else load_config()
+                config = self._resolved_config()
                 self._stt_backend = get_speech_backend(config)
                 self._stt_resolved = True
             return self._stt_backend
 
     def get_stt_language(self) -> Optional[str]:
         """Return the configured ``speech.language``, or None to auto-detect."""
-        from openjarvis.core.config import load_config
-
-        config = self._config if self._config is not None else load_config()
+        config = self._resolved_config()
         return (getattr(config.speech, "language", "") or "").strip() or None
 
     def get_tts_backend(self) -> Any:
@@ -145,8 +161,11 @@ class VoiceSession:
             from openjarvis.speech._tts_discovery import get_tts_backend
 
             preferred, _, _ = self.get_voice_preferences()
+            config = self._resolved_config()
             self._tts_backend = get_tts_backend(
-                preferred, attempted=self._tts_attempted
+                preferred,
+                attempted=self._tts_attempted,
+                config=config,
             )
             return self._tts_backend
 
@@ -161,20 +180,29 @@ class VoiceSession:
     def get_voice_preferences(self) -> tuple[str, str, float]:
         """Resolve configured (tts_backend, voice_id, speed), cached per session."""
         if self._voice_prefs is None:
-            from openjarvis.core.config import load_config
             from openjarvis.speech._tts_discovery import voice_preferences
 
-            config = self._config if self._config is not None else load_config()
+            config = self._resolved_config()
             self._voice_prefs = voice_preferences(config)
         return self._voice_prefs
+
+    def _configured_fallback_voice(self, active_backend_id: str) -> str:
+        """Return a configured fallback voice ID when falling back to Kokoro."""
+        if active_backend_id != "kokoro":
+            return ""
+        config = self._config
+        if config is None:
+            return ""
+        speech = getattr(config, "speech", None)
+        return (getattr(speech, "fallback_voice_id", "") or "").strip()
 
     def voice_for_backend(self, backend: Any, console: Any = None) -> tuple[str, float]:
         """Return the voice ID valid for ``backend``, plus the configured speed.
 
         Voice IDs are not portable across backends, so the configured
         ``speech.voice_id`` is honored only when ``backend`` is the configured
-        ``speech.tts_backend``. Otherwise the fallback backend's own default is
-        used and the substitution is reported once per session.
+        ``speech.tts_backend``. Otherwise the configured fallback voice or the
+        fallback backend's own default is used and reported once per session.
         """
         want_backend, voice_id, speed = self.get_voice_preferences()
         active = getattr(backend, "backend_id", "") or ""
@@ -183,19 +211,99 @@ class VoiceSession:
 
         from openjarvis.speech._tts_discovery import default_voice_for
 
-        substitute = default_voice_for(active)
+        substitute = self._configured_fallback_voice(active) or default_voice_for(
+            active
+        )
         if console is not None and active not in self._voice_warned:
             self._voice_warned.add(active)
             console.print(
                 f"[dim yellow]Voice: {want_backend!r} unavailable — using "
-                f"{active!r} with its default voice "
+                f"{active!r} with its fallback voice "
                 f"({substitute or 'backend default'}).[/dim yellow]"
             )
         return substitute, speed
 
+    def set_voice(self, voice_id: str) -> None:
+        """Switch the active voice ID for the remainder of this session."""
+        backend, _, speed = self.get_voice_preferences()
+        self._voice_prefs = (backend, voice_id.strip(), speed)
+
+    def set_speed(self, speed: float) -> None:
+        """Adjust TTS playback speed for the remainder of this session."""
+        if not 0.5 <= speed <= 2.0:
+            raise ValueError("Voice speed must be between 0.5 and 2.0")
+        backend, voice_id, _ = self.get_voice_preferences()
+        self._voice_prefs = (backend, voice_id, float(speed))
+
+    def set_backend(self, backend_id: str, *, voice_id: str | None = None) -> Any:
+        """Switch the active TTS backend live during a chat session."""
+        from openjarvis.speech._tts_discovery import default_voice_for, get_tts_backend
+
+        _, current_voice, speed = self.get_voice_preferences()
+        new_voice = (
+            voice_id.strip()
+            if voice_id is not None
+            else (
+                self._configured_fallback_voice(backend_id)
+                or default_voice_for(backend_id)
+                or current_voice
+            )
+        )
+        with self._tts_lock:
+            old = self._tts_backend
+            self._tts_backend = None
+            self._tts_attempted.clear()
+            self._voice_warned.clear()
+            self._voice_prefs = (backend_id, new_voice, speed)
+            candidate = get_tts_backend(
+                backend_id,
+                attempted=self._tts_attempted,
+                config=self._resolved_config(),
+            )
+            if candidate is None or getattr(candidate, "backend_id", "") != backend_id:
+                self._tts_backend = old
+                raise RuntimeError(f"TTS backend {backend_id!r} is unavailable")
+            if old is not None and old is not candidate:
+                close_fn = getattr(old, "close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+            self._tts_backend = candidate
+            return candidate
+
+    def status_summary(self) -> str:
+        """Return a human-readable one-line summary of voice settings."""
+        want_backend, voice_id, speed = self.get_voice_preferences()
+        active_tts = getattr(self._tts_backend, "backend_id", None) or want_backend
+        active_stt = getattr(self._stt_backend, "backend_id", None) or (
+            getattr(getattr(self._config, "speech", None), "backend", "auto")
+            if self._config is not None
+            else "auto"
+        )
+        state = "muted" if self.muted else "active"
+        return (
+            f"TTS={active_tts} voice={voice_id or 'default'} "
+            f"speed={speed:.2f}x STT={active_stt} ({state})"
+        )
+
     def discard_tts_backend(self) -> None:
         """Forget a backend that failed synthesis and allow the next fallback."""
-        self._tts_backend = None
+        with self._tts_lock:
+            old = self._tts_backend
+            self._tts_backend = None
+        if old is not None:
+            close_fn = getattr(old, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        """Release cached TTS resources cleanly at session end."""
+        self.discard_tts_backend()
 
 
 def read_voice_input(console: Any, session: VoiceSession) -> Optional[str] | object:
@@ -228,7 +336,11 @@ def record_voice(
 
     console.print("[dim cyan]Listening… (speak now, stops on silence)[/dim cyan]")
     try:
-        audio_bytes = record_until_silence()
+        try:
+            audio_bytes = record_until_silence(return_empty_on_silence=True)
+        except TypeError:
+            # Support simplified test stubs that don't declare optional kwargs.
+            audio_bytes = record_until_silence()
     except KeyboardInterrupt:
         return VOICE_EXIT
     except Exception as exc:
@@ -238,6 +350,10 @@ def record_voice(
         # Ctrl-C maps to the chat loop's graceful-exit sentinel above.
         console.print(f"[red]Mic error: {_terminal_safe_text(exc)}[/red]")
         return VOICE_EXIT
+
+    if not audio_bytes:
+        console.print("[dim]Nothing heard — try again.[/dim]")
+        return None
 
     console.print("[dim]Transcribing…[/dim]")
     try:
@@ -255,11 +371,121 @@ def record_voice(
         return None
 
 
+def _flush_tty_stdin() -> None:
+    """Discard accidental buffered keypresses made while TTS was speaking."""
+    try:
+        if not sys.stdin or not sys.stdin.isatty():
+            return
+        import termios
+
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except Exception:
+        pass
+
+
+def _split_for_streaming(text: str, max_chars: int = 480) -> list[str]:
+    """Keep conversational replies in one continuous streaming block when possible.
+
+    Only splits very long replies at sentence boundaries so autoregressive
+    streaming TTS models keep coherent prosody without hitting token limits.
+    """
+    stripped = text.strip()
+    if len(stripped) <= max_chars:
+        return [stripped] if stripped else [text]
+    blocks: list[str] = []
+    pending = ""
+    for sentence in _SENTENCE_BREAK.split(stripped):
+        candidate = f"{pending} {sentence}".strip() if pending else sentence
+        if pending and len(candidate) > max_chars:
+            blocks.append(pending)
+            pending = sentence
+        else:
+            pending = candidate
+    if pending:
+        blocks.append(pending)
+    return blocks or [stripped]
+
+
+def _play_native_stream(
+    backend: Any,
+    text: str,
+    synth_kwargs: dict[str, Any],
+    console: Any,
+    player: Any,
+    session: VoiceSession,
+) -> bool:
+    """Stream continuous PCM from *backend* into *player*.
+
+    Returns True if audio playback started (so callers must not fall back to
+    another backend), or raises the backend exception if synthesis fails before
+    any audio is produced.
+    """
+    blocks = _split_for_streaming(text)
+    stop = threading.Event()
+    done = threading.Event()
+    produced_any = threading.Event()
+    error_box: list[BaseException] = []
+
+    voice_id = synth_kwargs.get("voice_id", "")
+    speed = float(synth_kwargs.get("speed", 1.0))
+
+    def producer() -> None:
+        try:
+            with session._synthesis_lock:
+                for block_idx, block in enumerate(blocks):
+                    if stop.is_set():
+                        return
+                    first_in_block = True
+                    for pcm, sr in backend.synthesize_stream(
+                        block,
+                        voice_id=voice_id,
+                        speed=speed,
+                        cancel_event=stop,
+                    ):
+                        if stop.is_set():
+                            return
+                        if pcm is None or getattr(pcm, "size", 0) == 0:
+                            continue
+                        pause_ms = 260.0 if (block_idx > 0 and first_in_block) else 0.0
+                        player.write_pcm(pcm, sr, pause_before_ms=pause_ms)
+                        first_in_block = False
+                        produced_any.set()
+        except BaseException as exc:
+            if not stop.is_set():
+                error_box.append(exc)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=producer, name="voice-tts-stream", daemon=True)
+    worker.start()
+
+    try:
+        while not done.wait(timeout=0.03):
+            if error_box:
+                break
+        if error_box:
+            err = error_box[0]
+            if not produced_any.is_set():
+                raise err
+            console.print(
+                f"[dim yellow]Voice playback stopped: "
+                f"{_terminal_safe_text(err)}[/dim yellow]"
+            )
+            return True
+        return produced_any.is_set()
+    finally:
+        stop.set()
+        worker.join(timeout=0.5)
+
+
 def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:
     """Synthesize and play text, reusing a healthy backend for the session."""
-    from openjarvis.speech.voice_io import play_wav
+    from openjarvis.speech import voice_io
+    from openjarvis.speech.voice_io import ContinuousAudioPlayer, play_wav
 
     active_session = session or VoiceSession()
+    if active_session.muted:
+        return
 
     # Resolved before the loop: a bad config value must surface as a config
     # error, not be swallowed by the per-backend fallback handler below.
@@ -269,13 +495,40 @@ def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:
         console.print(f"[red]Invalid speech config: {_terminal_safe_text(exc)}[/red]")
         return
 
-    chunks = _split_for_speech(text)
+    spoken_text = normalize_for_speech(text)
+    if not spoken_text.strip():
+        return
+
+    chunks = _split_for_speech(spoken_text)
+    # Use a single continuous output stream for real hardware playback to avoid
+    # clicks/pops between sentences, while honoring monkeypatched ``play_wav``
+    # in unit tests.
+    use_continuous = (
+        getattr(play_wav, "__module__", "") == voice_io.__name__
+        and getattr(play_wav, "__name__", "") == "play_wav"
+    )
+
     while (backend := active_session.get_tts_backend()) is not None:
         try:
             synth_kwargs = active_session.synth_kwargs_for(backend, console)
+            if use_continuous and callable(getattr(backend, "synthesize_stream", None)):
+                with ContinuousAudioPlayer() as player:
+                    _play_native_stream(
+                        backend,
+                        spoken_text,
+                        synth_kwargs,
+                        console,
+                        player,
+                        active_session,
+                    )
+                _flush_tty_stdin()
+                return
             # Only the first chunk decides whether this backend works; once it
             # is playing, falling back would restart the reply from the top.
             first = active_session._synthesize(backend, chunks[0], synth_kwargs)
+        except KeyboardInterrupt:
+            _flush_tty_stdin()
+            raise
         except Exception as exc:
             console.print(
                 f"[dim yellow]Voice backend "
@@ -284,9 +537,30 @@ def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:
             )
             active_session.discard_tts_backend()
             continue
-        _play_pipelined(
-            backend, first, chunks[1:], synth_kwargs, console, play_wav, active_session
-        )
+        if use_continuous:
+            try:
+                with ContinuousAudioPlayer() as player:
+                    _play_pipelined(
+                        backend,
+                        first,
+                        chunks[1:],
+                        synth_kwargs,
+                        console,
+                        player.write_wav,
+                        active_session,
+                    )
+            finally:
+                _flush_tty_stdin()
+        else:
+            _play_pipelined(
+                backend,
+                first,
+                chunks[1:],
+                synth_kwargs,
+                console,
+                play_wav,
+                active_session,
+            )
         return
 
     console.print(

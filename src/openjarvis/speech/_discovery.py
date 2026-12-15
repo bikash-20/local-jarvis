@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 # Priority order: local first, then cloud
 DISCOVERY_ORDER = [
+    "vosk",
     "faster-whisper",
     "openai",
     "deepgram",
@@ -36,6 +37,8 @@ def _create_backend(
                 device=config.speech.device,
                 compute_type=config.speech.compute_type,
             )
+        elif key == "vosk":
+            return backend_cls(model_path=config.speech.vosk_model_path)
         elif key == "openai":
             api_key = os.environ.get("OPENAI_API_KEY", "")
             if not api_key:

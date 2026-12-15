@@ -155,3 +155,22 @@ def test_synthesis_failure_falls_back_without_retrying_or_leaking_voice(monkeypa
         ("kokoro", "bm_george"),
     ]
     assert played == [b"wav", b"wav"]
+
+
+def test_configured_fallback_voice_used_when_falling_back_to_kokoro():
+    @dataclass
+    class _SpeechWithFallback(_Speech):
+        fallback_voice_id: str = "af_heart"
+
+    session = VoiceSession(
+        config=_Config(
+            speech=_SpeechWithFallback(
+                tts_backend="mlx_tts",
+                voice_id="Serena",
+                fallback_voice_id="af_heart",
+            )
+        )
+    )
+
+    assert session.voice_for_backend(_Backend("mlx_tts")) == ("Serena", 1.0)
+    assert session.voice_for_backend(_Backend("kokoro")) == ("af_heart", 1.0)

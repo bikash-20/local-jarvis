@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import warnings
 from inspect import signature
+from pathlib import Path
 from typing import List, Optional
 
 from openjarvis.core.registry import SpeechRegistry
@@ -89,8 +91,13 @@ class FasterWhisperBackend(SpeechBackend):
                 )
                 raise ImportError(self._last_error)
             compute_type = self._resolve_compute_type()
+            model_ref = self._model_size
+            if model_ref.startswith("~") or os.sep in model_ref:
+                expanded = Path(model_ref).expanduser()
+                if expanded.exists():
+                    model_ref = str(expanded)
             self._model = WhisperModel(
-                self._model_size,
+                model_ref,
                 device=self._device,
                 compute_type=compute_type,
             )
@@ -131,8 +138,16 @@ class FasterWhisperBackend(SpeechBackend):
                     kwargs["hotwords"] = hotwords
                     kwargs["vad_filter"] = True
 
-                segments_iter, info = model.transcribe(tmp.name, **kwargs)
-                segments_list = list(segments_iter)
+                with warnings.catch_warnings():
+                    # NumPy 2.x Accelerate BLAS emits benign matmul RuntimeWarnings
+                    # inside faster_whisper's mel filterbank on Apple Silicon.
+                    warnings.filterwarnings(
+                        "ignore",
+                        message=r".*encountered in matmul.*",
+                        category=RuntimeWarning,
+                    )
+                    segments_iter, info = model.transcribe(tmp.name, **kwargs)
+                    segments_list = list(segments_iter)
             finally:
                 try:
                     os.unlink(tmp.name)

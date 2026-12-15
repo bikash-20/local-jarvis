@@ -1623,8 +1623,9 @@ class OperatorsConfig:
 class SpeechConfig:
     """Speech-to-text settings."""
 
-    backend: str = "auto"  # "auto", "faster-whisper", "openai", "deepgram"
+    backend: str = "auto"  # "auto", "vosk", "faster-whisper", "openai", "deepgram"
     model: str = "base"  # Whisper model size: tiny, base, small, medium, large-v3
+    vosk_model_path: str = ""  # Local Vosk model directory
     language: str = ""  # Empty = auto-detect
     device: str = "auto"  # "auto", "cpu", "cuda"
     compute_type: str = "float16"  # "float16", "int8", "float32"
@@ -1633,8 +1634,14 @@ class SpeechConfig:
     # back to a different backend that backend's own default voice is used.
     # Kokoro IDs: bm_george / bm_lewis (British male), bf_emma / bf_isabella
     # (British female), af_* / am_* (American).
-    tts_backend: str = "kokoro"  # "kokoro", "openai_tts", "cartesia", "elevenlabs"
+    # Backends: "kokoro", "mlx_tts", "openai_tts", "cartesia", "elevenlabs"
+    tts_backend: str = "kokoro"
+    tts_model: str = ""  # Optional local TTS model ID/path (e.g. MLX Qwen3-TTS repo)
     voice_id: str = "bm_george"
+    fallback_voice_id: str = ""  # Optional Kokoro fallback voice when primary TTS fails
+    voice_instruct: str = ""  # Optional style/persona prompt (e.g. Qwen3-TTS instruct)
+    voice_ref_audio: str = ""  # Optional local WAV reference clip for voice cloning
+    voice_ref_text: str = ""  # Transcript corresponding to voice_ref_audio
     voice_speed: float = 1.0
 
 

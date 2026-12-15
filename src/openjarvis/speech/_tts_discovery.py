@@ -18,13 +18,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # Priority order: local first, then cloud.
-TTS_BACKEND_ORDER = ("kokoro", "openai_tts", "cartesia", "elevenlabs")
+# ``kokoro`` remains first in fallback order so existing callers with an
+# explicit cloud backend still fall back to Kokoro; explicit ``tts_backend = "mlx_tts"``
+# is always tried first via ``preferred``.
+TTS_BACKEND_ORDER = ("kokoro", "mlx_tts", "openai_tts", "cartesia", "elevenlabs")
 
 # Voice IDs are backend-specific and NOT portable. ``speech.voice_id`` applies
 # only to ``speech.tts_backend``; if synthesis falls back to another backend we
 # use that backend's own default rather than passing an unrecognized ID through.
 BACKEND_DEFAULT_VOICE = {
     "kokoro": "bm_george",  # British male
+    "mlx_tts": "Serena",  # Qwen3-TTS warm female preset
     "openai_tts": "onyx",  # deepest OpenAI preset
     "cartesia": "",  # no safe static default; let Cartesia choose
     "elevenlabs": _ELEVENLABS_VOICE_ID,
@@ -36,10 +40,35 @@ def default_voice_for(backend_id: str) -> str:
     return BACKEND_DEFAULT_VOICE.get(backend_id, "")
 
 
+def _instantiate_tts_backend(
+    key: str,
+    backend_cls: Any,
+    config: Optional["JarvisConfig"] = None,
+) -> Any:
+    """Construct *backend_cls*, forwarding relevant ``config.speech`` fields."""
+    speech = getattr(config, "speech", None) if config is not None else None
+    if speech is None:
+        return backend_cls()
+
+    if key == "mlx_tts":
+        return backend_cls(
+            model_id=getattr(speech, "tts_model", "") or "",
+            language=getattr(speech, "language", "") or "English",
+            instruct=getattr(speech, "voice_instruct", "") or "",
+            ref_audio=getattr(speech, "voice_ref_audio", "") or "",
+            ref_text=getattr(speech, "voice_ref_text", "") or "",
+        )
+    if key == "kokoro":
+        device = getattr(speech, "device", "auto") or "auto"
+        return backend_cls(device=device)
+    return backend_cls()
+
+
 def get_tts_backend(
     preferred: str = "",
     *,
     attempted: Optional[set[str]] = None,
+    config: Optional["JarvisConfig"] = None,
 ) -> Optional[Any]:
     """Return the first healthy TTS backend, preferring *preferred*.
 
@@ -60,7 +89,11 @@ def get_tts_backend(
         if not TTSRegistry.contains(key):
             continue
         try:
-            candidate = TTSRegistry.get(key)()
+            backend_cls = TTSRegistry.get(key)
+            try:
+                candidate = _instantiate_tts_backend(key, backend_cls, config)
+            except TypeError:
+                candidate = backend_cls()
             if candidate.health():
                 return candidate
         except Exception:

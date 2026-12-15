@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from datetime import datetime
 from typing import List, Optional
 
 import click
@@ -27,6 +28,20 @@ def _safe_rich_label(value: object) -> str:
     from openjarvis.cli._model_switch import sanitize_model_id
 
     return escape(sanitize_model_id(str(value)))
+
+
+def _swasti_greeting(now: datetime | None = None) -> str:
+    """Create a short, local-time greeting for Swasti's interactive session."""
+    hour = (now or datetime.now().astimezone()).hour
+    if 5 <= hour < 12:
+        salutation = "morning"
+    elif 12 <= hour < 17:
+        salutation = "afternoon"
+    elif 17 <= hour < 22:
+        salutation = "evening"
+    else:
+        salutation = "night"
+    return f"Good {salutation}, Boss. Swasti is ready. How can I help?"
 
 
 def _load_mcp_tools(
@@ -66,6 +81,75 @@ def _close_mcp_clients(clients: list) -> None:
             client.close()
         except Exception as exc:  # best-effort cleanup on exit
             logger.debug("Failed to close MCP client: %s", exc)
+
+
+def _handle_voice_command(
+    raw_cmd: str,
+    console: Console,
+    voice_session: VoiceSession | None,
+) -> None:
+    """Handle interactive ``/voice`` controls during a chat session."""
+    if voice_session is None:
+        console.print(
+            "[yellow]Voice mode is off. Restart with `jarvis chat --voice`.[/yellow]"
+        )
+        return
+
+    parts = raw_cmd.split()
+    sub = parts[1].lower() if len(parts) > 1 else "status"
+
+    if sub in ("status", "info"):
+        console.print(f"[cyan]Voice:[/cyan] {voice_session.status_summary()}")
+        return
+    if sub == "mute":
+        voice_session.muted = True
+        console.print("[dim]Voice output muted.[/dim]")
+        return
+    if sub == "unmute":
+        voice_session.muted = False
+        console.print("[dim]Voice output enabled.[/dim]")
+        return
+    if sub == "speed" and len(parts) >= 3:
+        try:
+            voice_session.set_speed(float(parts[2]))
+        except ValueError as exc:
+            console.print(f"[red]{escape(str(exc))}[/red]")
+            return
+        console.print(f"[cyan]Voice:[/cyan] {voice_session.status_summary()}")
+        return
+    if sub in ("set", "voice") and len(parts) >= 3:
+        voice_session.set_voice(parts[2])
+        console.print(f"[cyan]Voice:[/cyan] {voice_session.status_summary()}")
+        return
+    if sub == "backend" and len(parts) >= 3:
+        voice_override = parts[3] if len(parts) >= 4 else None
+        try:
+            voice_session.set_backend(parts[2], voice_id=voice_override)
+        except Exception as exc:
+            console.print(f"[red]{escape(str(exc))}[/red]")
+            return
+        console.print(f"[cyan]Voice:[/cyan] {voice_session.status_summary()}")
+        return
+    if sub == "test":
+        try:
+            speak(
+                "Voice check complete. Everything sounds clear and ready.",
+                console,
+                voice_session,
+            )
+        except KeyboardInterrupt:
+            console.print("\n[dim]Playback interrupted.[/dim]")
+        return
+
+    console.print(
+        "[bold]Voice commands:[/bold]\n"
+        "  /voice                  — show active voice settings\n"
+        "  /voice mute | unmute    — toggle spoken output\n"
+        "  /voice speed <0.5-2.0>  — change speaking speed\n"
+        "  /voice set <voice_id>   — switch voice (e.g. Serena, af_heart)\n"
+        "  /voice backend <name>   — switch TTS backend (mlx_tts, kokoro)\n"
+        "  /voice test             — play a quick audio check"
+    )
 
 
 def _read_input(prompt: str = "You> ") -> Optional[str]:
@@ -342,11 +426,14 @@ def chat(
 
     # Keep voice state outside the core chat path so picker/runtime changes can
     # be layered independently. Loaded speech models live for this session.
+    will_greet = effective_mf.persona_name == "swasti"
     voice_session = VoiceSession(config) if voice_mode else None
-    if voice_session is not None and sys.stdin.isatty():
-        # Overlap model loading with the user's first utterance instead of
-        # paying for it inside the first turn.
-        voice_session.warm_up()
+    if voice_session is not None:
+        context.call_on_close(voice_session.close)
+        if sys.stdin.isatty() and not will_greet:
+            # Overlap model loading with the user's first utterance when no
+            # immediate greeting is about to play.
+            voice_session.warm_up()
 
     # Print banner
     voice_hint = (
@@ -355,8 +442,9 @@ def chat(
         if voice_mode
         else ""
     )
+    chat_title = "Swasti" if effective_mf.persona_name == "swasti" else "OpenJarvis"
     console.print(
-        f"[green bold]OpenJarvis Chat[/green bold]\n"
+        f"[green bold]{chat_title} Chat[/green bold]\n"
         f"  Engine: [cyan]{_safe_rich_label(engine_name)}[/cyan]  "
         f"Model: [cyan]{_safe_rich_label(model)}[/cyan]"
         f"  Agent: [cyan]{_safe_rich_label(agent_key or 'direct')}[/cyan]\n"
@@ -372,6 +460,19 @@ def chat(
     _banner = render_startup_banner(get_status())
     if _banner:
         console.print(f"[dim cyan]{_banner}[/dim cyan]")
+
+    if will_greet:
+        greeting = _swasti_greeting()
+        console.print(f"[bold magenta]Swasti:[/bold magenta] {greeting}")
+        if voice_session is not None:
+            try:
+                speak(greeting, console, voice_session)
+            except KeyboardInterrupt:
+                console.print("\n[dim]Greeting skipped.[/dim]")
+            if sys.stdin.isatty():
+                # Start STT warm-up right after the greeting finishes so C++
+                # STT model loading never contends with opening-line playback.
+                voice_session.warm_up(include_tts=False)
 
     # Completion-notification dispatcher (fires once per task per session)
     from openjarvis.cli._chat_notifications import NotificationDispatcher
@@ -470,9 +571,13 @@ def chat(
                 "  /clear        — clear conversation\n"
                 "  /model        — show model info\n"
                 "  /runtime      — Ollama context + GPU offload for this session\n"
+                "  /voice        — inspect or adjust voice settings\n"
                 "  /history      — show conversation\n"
                 "  /help         — this message"
             )
+            continue
+        elif cmd == "/voice" or cmd.startswith("/voice "):
+            _handle_voice_command(user_input, console, voice_session)
             continue
         elif cmd == "/history":
             if not history:
@@ -554,7 +659,10 @@ def chat(
             console.print()
             if voice_mode:
                 assert voice_session is not None
-                speak(content, console, voice_session)
+                try:
+                    speak(content, console, voice_session)
+                except KeyboardInterrupt:
+                    console.print("\n[dim]Playback interrupted.[/dim]")
 
             publish_completed_exchange(
                 bus,
